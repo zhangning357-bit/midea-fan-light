@@ -1,0 +1,157 @@
+# ==================================================================
+# ESP32 BLE 天线对比测试固件（不控灯，只测量）
+#
+# 用途：换不同天线 / 换不同摆放位置，各跑固定时长，比较五颗风扇灯的
+#       实测 RSSI 与 WiFi 信号，用来决定家里最终用几块板、放在哪。
+#
+# 输出两种日志行（都以 ANT 开头，便于脚本抓取）：
+#   ANT,<毫秒>,<灯位>,<rssi>                      每条广播一条原始样本
+#   ANT10,<秒>,<WiFi dBm>,<各灯样本数...>,<可见设备数>
+#
+# 用法：
+#   python -m esphome run antenna-test.yaml           # 首次串口刷入
+#   python -m esphome logs antenna-test.yaml --device antenna-test.local > ant-A.log
+#   换天线后存成 ant-B.log，跑同样时长
+#   python antenna_report.py ant-A.log ant-B.log --labels 原装,外置3dBi
+#
+# 注意：variant 必须与实际芯片一致，见下方说明。
+# ==================================================================
+
+esphome:
+  name: antenna-test
+  friendly_name: 天线测试
+  includes:
+    - antenna_stats.h
+
+esp32:
+  # 按实际芯片改这一行：esp32c3 / esp32s3 / esp32c6 / esp32
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# 系统自身日志压到 WARN，避免刷屏把测量行冲掉
+logger:
+  level: INFO
+  logs:
+    esp32_ble_tracker: WARN
+    esp32_ble: WARN
+    wifi: WARN
+    improv_ble: WARN
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  # 关省电：扫描与 WiFi 共存时省电模式会拉低扫描占空比，影响样本率
+  power_save_mode: none
+  ap:
+    ssid: "antenna-test"
+    password: !secret fallback_hotspot_password
+
+captive_portal:
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi 信号"
+    id: wifi_sig
+    update_interval: 5s
+
+  # 每 10 秒窗口的平均 RSSI，用于 HA 里实时看曲线（统计仍以日志为准）
+  - platform: template
+    name: "RSSI DINING"
+    id: rssi_dining
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+  - platform: template
+    name: "RSSI LIVING"
+    id: rssi_living
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+  - platform: template
+    name: "RSSI CIWO"
+    id: rssi_ciwo
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+  - platform: template
+    name: "RSSI ZHUWO"
+    id: rssi_zhuwo
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+  - platform: template
+    name: "RSSI JINMEN"
+    id: rssi_jinmen
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+  - platform: template
+    name: "可见 BLE 设备数"
+    id: ble_dev_count
+    accuracy_decimals: 0
+    icon: "mdi:bluetooth-audio"
+
+esp32_ble_tracker:
+  scan_parameters:
+    # 连续扫描 = 100% 占空比，样本最密
+    continuous: true
+    active: true
+  on_ble_advertise:
+    - lambda: |-
+        std::string mac = x.address_str();
+        ant_seen().insert(mac);          // 干扰密度统计
+
+        int idx = ant_index_for(mac);
+        if (idx < 0) return;
+
+        int r = x.get_rssi();
+        AntSlot *s = ant_slots();
+        s[idx].sum += r;
+        s[idx].cnt++;
+        if (s[idx].mn == 0 || r < s[idx].mn) s[idx].mn = r;
+        if (r > s[idx].mx) s[idx].mx = r;
+
+        // 原始样本行
+        ESP_LOGI("ANT", "ANT,%u,%s,%d", (unsigned) millis(), s[idx].key, r);
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          AntSlot *s = ant_slots();
+          float wifi = id(wifi_sig).state;
+          if (isnan(wifi)) wifi = -127.0f;
+
+          // 汇总行：WiFi + 五颗灯样本数 + 可见设备数
+          ESP_LOGI("ANT", "ANT10,%u,%.0f,%u,%u,%u,%u,%u,%u",
+                   (unsigned) (millis() / 1000), wifi,
+                   (unsigned) s[0].cnt, (unsigned) s[1].cnt, (unsigned) s[2].cnt,
+                   (unsigned) s[3].cnt, (unsigned) s[4].cnt,
+                   (unsigned) ant_seen().size());
+
+          for (int i = 0; i < 5; i++) {
+            if (s[i].cnt == 0) continue;
+            ESP_LOGI("ANT", "  %-6s n=%-3u avg=%d min=%d max=%d",
+                     s[i].key, (unsigned) s[i].cnt,
+                     (int) lroundf((float) s[i].sum / (float) s[i].cnt),
+                     (int) s[i].mn, (int) s[i].mx);
+          }
+
+          // 推送到 HA（无样本时保持上一次值）
+          if (s[0].cnt) id(rssi_dining).publish_state((float) s[0].sum / s[0].cnt);
+          if (s[1].cnt) id(rssi_living).publish_state((float) s[1].sum / s[1].cnt);
+          if (s[2].cnt) id(rssi_ciwo).publish_state((float) s[2].sum / s[2].cnt);
+          if (s[3].cnt) id(rssi_zhuwo).publish_state((float) s[3].sum / s[3].cnt);
+          if (s[4].cnt) id(rssi_jinmen).publish_state((float) s[4].sum / s[4].cnt);
+          id(ble_dev_count).publish_state((float) ant_seen().size());
+
+          ant_reset_window();

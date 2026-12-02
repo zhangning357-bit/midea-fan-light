@@ -1,0 +1,407 @@
+# ==================================================================
+# 美的风扇灯 ×2（美的照明小程序）BLE 接入 HA —— ESPHome 配置
+# 双灯版（板3）：次卧 + 进门次卧
+#   1号 00:00:70:22:05:51（小程序显示序 510522700000）
+#   进门次卧 00:00:70:2C:A3:6C（小程序显示序 6ca32c700000）
+# 环境要求：ESPHOME_ESP_IDF_PREFIX=C:/ESPHome/idf
+# 编译卡死时：在 .esphome/build/midea-fan-light/build 下用
+#   C:/ESPHome/idf/tools/ninja/1.12.1/ninja.exe -j 4 续建
+# ==================================================================
+
+esphome:
+  name: midea-fan-light-ciwo
+  friendly_name: Midea Fan Light 次卧
+  includes:
+    - midea_fan_controller_ciwo_jinmen.h
+    - midea_gatt_client.h
+
+esp32:
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  actions:
+    # 调试接口: target=1/2 选择灯, 发送任意 values HEX (如 "0601")
+    - action: midea_send_values
+      variables:
+        values_hex: string
+        target: int
+      then:
+        - lambda: |-
+            std::string hex = values_hex;
+            std::vector<uint8_t> vals;
+            auto hv = [](char c) -> int {
+              if (c >= '0' && c <= '9') return c - '0';
+              if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+              if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+              return -1;
+            };
+            for (size_t p = 0; p + 1 < hex.size(); p += 2) {
+              int hi = hv(hex[p]), lo = hv(hex[p+1]);
+              if (hi < 0 || lo < 0) { ESP_LOGE("midea_api", "bad hex: %s", hex.c_str()); return; }
+              vals.push_back((uint8_t)((hi << 4) | lo));
+            }
+            if (vals.empty()) return;
+            if (target == 2) midea_controller_2.send_values(vals);
+            else midea_controller_1.send_values(vals);
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # 2026-11-28 换新板(改进天线版): 默认发射功率, 观察稳定性
+  # (旧板天线差, 满功率发射谐波失真导致路由器解不出认证帧, 曾设 8.5dB)
+  fast_connect: true
+  # 关闭省电模式: modem sleep + BLE 扫描共存时在拥堵信道下会频繁掉线(实测每18s断连)
+  power_save_mode: none
+  # 静态IP: 重连无需扫描(快8秒)且地址稳定
+  manual_ip:
+    static_ip: 192.168.1.251
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+  ap:
+    ssid: "midea-ciwo-jinmen-ble"
+    password: !secret fallback_hotspot_password
+
+captive_portal:
+
+logger:
+  level: DEBUG
+
+# GATT 连接模式测试开关 (开=经 GATT 发对应指令变体)
+# 监听 BLE 广播，按 MAC 分发到对应控制器（扫描占空比降低给指令广播腾射频时间）
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms
+    window: 100ms
+    active: true
+  on_ble_advertise:
+    - lambda: |-
+        std::string mac = x.address_str();
+        std::vector<uint8_t> payload;
+        for (auto md : x.get_manufacturer_datas()) {
+          for (auto b : md.data) {
+            payload.push_back(b);
+          }
+        }
+        if (!payload.empty()) {
+          // 打印目标灯的信号强度, 便于排查覆盖范围
+          if (mac == "00:00:70:22:05:51" || mac == "00:00:70:2C:A3:6C") {
+            ESP_LOGI("ble_scan", "ADV from %s rssi=%d", mac.c_str(), x.get_rssi());
+          }
+          dispatch_advertisement(mac, payload);
+        }
+
+# 启动后把两组实体分别绑定到两个控制器实例
+interval:
+  - interval: 1s
+    then:
+      # 次卧/进门次卧同型号, 两块灯都走 GATT 长连接 (进门次卧并入)
+      - lambda: 'midea_controller_1.gatt_tick(); midea_controller_2.gatt_tick();'
+      - lambda: |-
+          static bool init1 = false;
+          if (!init1) {
+            midea_controller_1.set_entities(
+              id(midea_fan_entity_1),
+              id(midea_light_switch_1),
+              id(midea_nature_wind_1),
+              id(midea_timer_remaining_1),
+              id(midea_timer_select_1),
+              id(midea_fan_speed_1),
+              id(midea_light_bright_1),
+              id(midea_light_colortemp_1)
+            );
+            init1 = true;
+            ESP_LOGI("midea_init", "Entities bound to controller 1!");
+          }
+          static bool init2 = false;
+          if (!init2) {
+            midea_controller_2.set_entities(
+              id(midea_fan_entity_2),
+              id(midea_light_switch_2),
+              id(midea_nature_wind_2),
+              id(midea_timer_remaining_2),
+              id(midea_timer_select_2),
+              id(midea_fan_speed_2),
+              id(midea_light_bright_2),
+              id(midea_light_colortemp_2)
+            );
+            init2 = true;
+            ESP_LOGI("midea_init", "Entities bound to controller 2 (主卧)!");
+          }
+
+sensor:
+  - platform: template
+    name: "Midea Fan Remaining Time 1"
+    id: midea_timer_remaining_1
+    unit_of_measurement: "min"
+    icon: "mdi:timer-sand"
+    accuracy_decimals: 0
+  - platform: template
+    name: "Midea Fan Remaining Time 2"
+    id: midea_timer_remaining_2
+    unit_of_measurement: "min"
+    icon: "mdi:timer-sand"
+    accuracy_decimals: 0
+
+# 灯光: 开关(060x) + 小夜灯(20%亮度) + 亮度/色温滑条(51xx/55xx 绝对指令, 广播回传状态)
+switch:
+  # 板载指示灯: C3 紧凑板 LED 接 GPIO8, 低电平点亮 -> inverted
+  # GPIO8 同时是 strapping 脚(启动须为高), 灭灯=拉高, 与启动要求一致, 不影响 boot
+  - platform: gpio
+    name: "板载指示灯"
+    id: onboard_led
+    pin:
+      number: GPIO8
+      inverted: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    name: "Midea Light 1"
+    id: midea_light_switch_1
+    restore_mode: disabled
+    turn_on_action:
+      - lambda: 'midea_controller_1.request_light(true);'
+    turn_off_action:
+      - lambda: 'midea_controller_1.request_light(false);'
+  - platform: template
+    name: "Midea Night Light 1"
+    id: midea_night_light_1
+    restore_mode: disabled
+    turn_on_action:
+      - lambda: 'midea_controller_1.request_night_light();'
+    turn_off_action:
+      - lambda: 'midea_controller_1.request_light(false);'
+  - platform: template
+    name: "Midea Light 2"
+    id: midea_light_switch_2
+    restore_mode: disabled
+    turn_on_action:
+      - lambda: 'midea_controller_2.request_light(true);'
+    turn_off_action:
+      - lambda: 'midea_controller_2.request_light(false);'
+  - platform: template
+    name: "Midea Night Light 2"
+    id: midea_night_light_2
+    restore_mode: disabled
+    turn_on_action:
+      - lambda: 'midea_controller_2.request_night_light();'
+    turn_off_action:
+      - lambda: 'midea_controller_2.request_light(false);'
+
+  # GATT 连接总开关: 手机小程序要连灯时先关掉 (灯只允许一个 GATT 连接)
+  - platform: template
+    name: "Midea GATT 连接"
+    id: gatt_conn_sw
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - lambda: 'midea_controller_1.gatt_enable(true); midea_controller_2.gatt_enable(true);'
+    turn_off_action:
+      - lambda: 'midea_controller_1.gatt_enable(false); midea_controller_2.gatt_enable(false);'
+
+  # 自然风/正反转协议位未验证, 设为乐观模式
+  - platform: template
+    name: "Midea Fan Nature Wind 1"
+    id: midea_nature_wind_1
+    restore_mode: disabled
+    optimistic: true
+    turn_on_action:
+      - lambda: 'midea_controller_1.send_values({0x1B});'
+    turn_off_action:
+      - lambda: 'midea_controller_1.send_values({0x1B});'
+  - platform: template
+    name: "Midea Fan Nature Wind 2"
+    id: midea_nature_wind_2
+    restore_mode: disabled
+    optimistic: true
+    turn_on_action:
+      - lambda: 'midea_controller_2.send_values({0x1B});'
+    turn_off_action:
+      - lambda: 'midea_controller_2.send_values({0x1B});'
+
+# 灯光亮度/色温滑条: 0-100%, 发送 51xx/55xx 绝对指令, 状态由广播回传自动同步
+number:
+  - platform: template
+    name: "Midea Light Brightness 1"
+    id: midea_light_bright_1
+    min_value: 0
+    max_value: 100
+    step: 1
+    icon: "mdi:brightness-percent"
+    set_action:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing())
+            midea_controller_1.send_values({0x51, (uint8_t)round(x * 2.55)});
+  - platform: template
+    name: "Midea Light Color Temp 1"
+    id: midea_light_colortemp_1
+    min_value: 0
+    max_value: 100
+    step: 1
+    icon: "mdi:temperature-kelvin"
+    set_action:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing())
+            midea_controller_1.send_values({0x55, (uint8_t)round(x * 2.55)});
+  - platform: template
+    name: "Midea Light Brightness 2"
+    id: midea_light_bright_2
+    min_value: 0
+    max_value: 100
+    step: 1
+    icon: "mdi:brightness-percent"
+    set_action:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing())
+            midea_controller_2.send_values({0x51, (uint8_t)round(x * 2.55)});
+  - platform: template
+    name: "Midea Light Color Temp 2"
+    id: midea_light_colortemp_2
+    min_value: 0
+    max_value: 100
+    step: 1
+    icon: "mdi:temperature-kelvin"
+    set_action:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing())
+            midea_controller_2.send_values({0x55, (uint8_t)round(x * 2.55)});
+
+# 风扇定时（原厂整小时预设, 状态回传未验证所以乐观模式）
+# 风扇档位选择（状态由广播回传自动同步: 关/1档~6档）
+select:
+  - platform: template
+    name: "Midea Fan Speed 1"
+    id: midea_fan_speed_1
+    icon: "mdi:fan"
+    options:
+      - "Off"
+      - "1档"
+      - "2档"
+      - "3档"
+      - "4档"
+      - "5档"
+      - "6档"
+    set_action:
+      - lambda: |-
+          if (x == "Off") midea_controller_1.request_fan(false);
+          else if (x.size() > 0 && x[0] >= '1' && x[0] <= '6') midea_controller_1.request_speed(x[0] - '0');
+  - platform: template
+    name: "Midea Fan Speed 2"
+    id: midea_fan_speed_2
+    icon: "mdi:fan"
+    options:
+      - "Off"
+      - "1档"
+      - "2档"
+      - "3档"
+      - "4档"
+      - "5档"
+      - "6档"
+    set_action:
+      - lambda: |-
+          if (x == "Off") midea_controller_2.request_fan(false);
+          else if (x.size() > 0 && x[0] >= '1' && x[0] <= '6') midea_controller_2.request_speed(x[0] - '0');
+  - platform: template
+    name: "Midea Fan Timer 1"
+    id: midea_timer_select_1
+    icon: "mdi:timer-outline"
+    optimistic: true
+    options:
+      - "Off"
+      - "1h"
+      - "2h"
+      - "3h"
+      - "4h"
+      - "5h"
+      - "6h"
+    set_action:
+      - lambda: |-
+          if (x == "Off") midea_controller_1.send_values({0x50});
+          else if (x == "1h") midea_controller_1.send_values({0x52});
+          else if (x == "2h") midea_controller_1.send_values({0x53});
+          else if (x == "3h") midea_controller_1.send_values({0x54});
+          else if (x == "4h") midea_controller_1.send_values({0x55});
+          else if (x == "5h") midea_controller_1.send_values({0x57});
+          else if (x == "6h") midea_controller_1.send_values({0x58});
+  - platform: template
+    name: "Midea Fan Timer 2"
+    id: midea_timer_select_2
+    icon: "mdi:timer-outline"
+    optimistic: true
+    options:
+      - "Off"
+      - "1h"
+      - "2h"
+      - "3h"
+      - "4h"
+      - "5h"
+      - "6h"
+    set_action:
+      - lambda: |-
+          if (x == "Off") midea_controller_2.send_values({0x50});
+          else if (x == "1h") midea_controller_2.send_values({0x52});
+          else if (x == "2h") midea_controller_2.send_values({0x53});
+          else if (x == "3h") midea_controller_2.send_values({0x54});
+          else if (x == "4h") midea_controller_2.send_values({0x55});
+          else if (x == "5h") midea_controller_2.send_values({0x57});
+          else if (x == "6h") midea_controller_2.send_values({0x58});
+
+# 虚拟风扇：6 档风速（09为切换指令, 固件内带状态确认重试）
+fan:
+  - platform: template
+    name: "Midea Fan 1"
+    id: midea_fan_entity_1
+    restore_mode: no_restore
+    speed_count: 6
+    has_direction: true
+    on_turn_on:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing()) midea_controller_1.request_fan(true);
+    on_turn_off:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing()) midea_controller_1.request_fan(false);
+    on_speed_set:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing()) {
+            if (x == 1) midea_controller_1.send_values({0x19});
+            else if (x == 2) midea_controller_1.send_values({0x1A});
+            else if (x == 3) midea_controller_1.send_values({0x81});
+            else if (x == 4) midea_controller_1.send_values({0x88});
+            else if (x == 5) midea_controller_1.send_values({0x85});
+            else if (x == 6) midea_controller_1.send_values({0x86});
+          }
+    on_direction_set:
+      - lambda: |-
+          if (!midea_controller_1.is_syncing()) midea_controller_1.send_values({0x1C});
+  - platform: template
+    name: "Midea Fan 2"
+    id: midea_fan_entity_2
+    restore_mode: no_restore
+    speed_count: 6
+    has_direction: true
+    on_turn_on:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing()) midea_controller_2.request_fan(true);
+    on_turn_off:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing()) midea_controller_2.request_fan(false);
+    on_speed_set:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing()) {
+            if (x == 1) midea_controller_2.send_values({0x19});
+            else if (x == 2) midea_controller_2.send_values({0x1A});
+            else if (x == 3) midea_controller_2.send_values({0x81});
+            else if (x == 4) midea_controller_2.send_values({0x88});
+            else if (x == 5) midea_controller_2.send_values({0x85});
+            else if (x == 6) midea_controller_2.send_values({0x86});
+          }
+    on_direction_set:
+      - lambda: |-
+          if (!midea_controller_2.is_syncing()) midea_controller_2.send_values({0x1C});

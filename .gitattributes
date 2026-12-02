@@ -1,0 +1,9 @@
+# 统一换行符，避免不同平台 diff 爆炸
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.bin binary
+*.elf binary
+*.png binary
+*.jpg binary
+*.pdf binary
